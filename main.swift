@@ -95,6 +95,32 @@ enum NightShift {
     }
 }
 
+// MARK: - 蓝牙（IOBluetooth 框架导出的 C 函数，blueutil 同款，不启动进程）
+
+enum Bluetooth {
+    private typealias GetFn = @convention(c) () -> Int32
+    private typealias SetFn = @convention(c) (Int32) -> Void
+
+    nonisolated(unsafe) private static let handle: UnsafeMutableRawPointer? =
+        dlopen("/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth", RTLD_NOW)
+
+    private static let getPower: GetFn? = {
+        guard let h = handle, let p = dlsym(h, "IOBluetoothPreferenceGetControllerPowerState") else { return nil }
+        return unsafeBitCast(p, to: GetFn.self)
+    }()
+
+    private static let setPower: SetFn? = {
+        guard let h = handle, let p = dlsym(h, "IOBluetoothPreferenceSetControllerPowerState") else { return nil }
+        return unsafeBitCast(p, to: SetFn.self)
+    }()
+
+    static var available: Bool { getPower != nil && setPower != nil }
+
+    static func isOn() -> Bool { (getPower?() ?? 0) != 0 }
+
+    static func set(_ on: Bool) { setPower?(on ? 1 : 0) }
+}
+
 // MARK: - 镜像显示（系统公开接口 CoreGraphics）
 
 enum Mirroring {
@@ -180,6 +206,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Switch(title: "静音", symbol: "speaker.slash",
                    isOn: { isOutputMuted() },
                    set: { on in _ = osa("set volume output muted \(on)") }),
+            Switch(title: "蓝牙", symbol: "dot.radiowaves.left.and.right",
+                   isOn: { Bluetooth.isOn() },
+                   set: { on in Bluetooth.set(on) }),
             Switch(title: "隐藏桌面文件", symbol: "eye.slash",
                    isOn: { !readBool("com.apple.finder", "CreateDesktop", fallback: true) },
                    set: { on in
@@ -380,8 +409,13 @@ final class ScreenCleaner {
             w.isOpaque = true
             w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             w.setFrame(screen.frame, display: true)
-            w.onKeyDown = { [weak self] e in self?.keyDown(e) }
-            w.onKeyUp = { [weak self] e in self?.keyUp(e) }
+            // 事件拦截不可用时的兜底：窗口自己处理 Esc
+            w.onKeyDown = { [weak self] e in
+                if e.keyCode == 53 { self?.escDown(isRepeat: e.isARepeat) }
+            }
+            w.onKeyUp = { [weak self] e in
+                if e.keyCode == 53 { self?.escUp() }
+            }
 
             let label = NSTextField(labelWithString: "")
             label.textColor = NSColor(white: 0.35, alpha: 1)
@@ -394,7 +428,6 @@ final class ScreenCleaner {
             w.orderFrontRegardless()
             windows.append(w)
         }
-        updateHint()
 
         NSApp.presentationOptions = [.hideDock, .hideMenuBar, .disableProcessSwitching,
                                      .disableForceQuit, .disableSessionTermination,
@@ -403,17 +436,27 @@ final class ScreenCleaner {
         windows.first?.makeKeyAndOrderFront(nil)
         NSCursor.hide()
 
+        let blocked = installEventTap()
+        updateHint(blocked: blocked)
+
         countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.remaining -= 1
-                if self.remaining <= 0 { self.stop() } else { self.updateHint() }
+                if self.remaining <= 0 { self.stop() } else { self.updateHint(blocked: self.eventTap != nil) }
             }
+        }
+
+        if !blocked {
+            // 申请辅助功能权限（系统会弹出授权提示），本次先用窗口方式兜底
+            let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
         }
     }
 
     func stop() {
         guard isRunning else { return }
+        removeEventTap()
         escTimer?.invalidate(); escTimer = nil
         countdownTimer?.invalidate(); countdownTimer = nil
         windows.forEach { $0.orderOut(nil) }
@@ -423,21 +466,91 @@ final class ScreenCleaner {
         NSCursor.unhide()
     }
 
-    private func updateHint() {
-        let text = "屏幕清洁中 · 按住 Esc \(Int(holdSeconds)) 秒退出 · \(remaining) 秒后自动退出"
-        hintLabels.forEach { $0.stringValue = text }
+    private func updateHint(blocked: Bool) {
+        var text = "屏幕清洁中 · 按住 Esc \(Int(holdSeconds)) 秒退出 · \(remaining) 秒后自动退出"
+        if !blocked {
+            text += "\n未获得「辅助功能」权限，键盘鼠标可能无法完全屏蔽，请在 系统设置 → 隐私与安全性 → 辅助功能 中允许 QuickSwitch"
+        }
+        hintLabels.forEach {
+            $0.stringValue = text
+            $0.maximumNumberOfLines = 2
+            $0.frame.size.height = blocked ? 24 : 48
+        }
     }
 
-    private func keyDown(_ e: NSEvent) {
-        guard e.keyCode == 53, !e.isARepeat, escTimer == nil else { return } // 53 = Esc
+    fileprivate func escDown(isRepeat: Bool) {
+        guard !isRepeat, escTimer == nil else { return }
         escTimer = Timer.scheduledTimer(withTimeInterval: holdSeconds, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.stop() }
         }
     }
 
-    private func keyUp(_ e: NSEvent) {
-        guard e.keyCode == 53 else { return }
+    fileprivate func escUp() {
         escTimer?.invalidate(); escTimer = nil
+    }
+
+    // MARK: 系统级事件拦截（CGEventTap，需要「辅助功能」权限）
+
+    fileprivate var eventTap: CFMachPort?
+    private var tapSource: CFRunLoopSource?
+
+    /// 吞掉所有键盘、鼠标、触控板、媒体键事件。成功返回 true
+    private func installEventTap() -> Bool {
+        var types: [CGEventType] = [
+            .keyDown, .keyUp, .flagsChanged,
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+            .otherMouseDown, .otherMouseUp,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .mouseMoved, .scrollWheel,
+        ]
+        // 14 = NX_SYSDEFINED：音量、亮度、播放等媒体键
+        if let sys = CGEventType(rawValue: 14) { types.append(sys) }
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap,
+                                          options: .defaultTap, eventsOfInterest: mask,
+                                          callback: cleanerTapCallback, userInfo: me)
+        else { return false }
+
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        eventTap = tap
+        tapSource = src
+        return true
+    }
+
+    private func removeEventTap() {
+        if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
+        if let src = tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
+        eventTap = nil
+        tapSource = nil
+    }
+}
+
+/// 事件拦截回调（在主线程 RunLoop 上执行）：识别 Esc 长按，其余事件一律丢弃
+private func cleanerTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent,
+                                userInfo: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let cleaner = Unmanaged<ScreenCleaner>.fromOpaque(userInfo).takeUnretainedValue()
+    return MainActor.assumeIsolated {
+        // 系统因超时或用户输入暂停了拦截：立即恢复
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = cleaner.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return nil
+        }
+        if type == .keyDown || type == .keyUp {
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if code == 53 {   // Esc
+                if type == .keyDown {
+                    cleaner.escDown(isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+                } else {
+                    cleaner.escUp()
+                }
+            }
+        }
+        return nil   // 吞掉事件
     }
 }
 
