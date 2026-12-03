@@ -229,7 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                        _ = osa("tell application \"System Events\" to tell appearance preferences to set dark mode to \(on)")
                    }),
             Switch(title: "防止休眠", symbol: "cup.and.saucer",
-                   isOn: { [weak self] in self?.caffeinate?.isRunning ?? false },
+                   isOn: { Lid.sleepDisabled() },
                    set: { [weak self] on in self?.setCaffeinate(on) }),
             Switch(title: "自动隐藏程序坞", symbol: "dock.rectangle",
                    isOn: { readBool("com.apple.dock", "autohide", fallback: false) },
@@ -251,6 +251,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         caffeinate?.terminate()
+        // 退出时恢复合盖休眠，避免电脑装进包里还一直醒着发热
+        if Lid.sleepDisabled() { _ = Lid.setSleepDisabled(false) }
     }
 
     // 每次打开菜单时重新读取状态，保证勾选和系统实际一致
@@ -356,18 +358,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// caffeinate 只能挡住"闲置休眠"，合盖休眠必须用 pmset disablesleep（需要管理员密码）
     private func setCaffeinate(_ on: Bool) {
+        guard Lid.setSleepDisabled(on) else { return }   // 用户取消授权就什么也不改
         if on {
             guard caffeinate?.isRunning != true else { return }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-            p.arguments = ["-di", "-w", "\(ProcessInfo.processInfo.processIdentifier)"]
+            p.arguments = ["-dis", "-w", "\(ProcessInfo.processInfo.processIdentifier)"]
             try? p.run()
             caffeinate = p
         } else {
             caffeinate?.terminate()
             caffeinate = nil
         }
+    }
+}
+
+// MARK: - 合盖不休眠
+
+enum Lid {
+    static func sleepDisabled() -> Bool {
+        sh("pmset -g | awk '/SleepDisabled/ {print $2}'") == "1"
+    }
+
+    /// 弹出系统管理员授权框执行 pmset，返回是否成功
+    static func setSleepDisabled(_ on: Bool) -> Bool {
+        let script = "do shell script \"/usr/bin/pmset -a disablesleep \(on ? 1 : 0)\" with administrator privileges"
+        var err: NSDictionary?
+        NSAppleScript(source: script)?.executeAndReturnError(&err)
+        return err == nil && sleepDisabled() == on
     }
 }
 
