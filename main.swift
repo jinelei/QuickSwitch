@@ -273,6 +273,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
 
+        // 已配置免密规则后这项自动隐藏
+        if !Lid.passwordlessAvailable() {
+            let nopass = NSMenuItem(title: "设置防休眠免密码（只需一次）",
+                                    action: #selector(setupNoPassword), keyEquivalent: "")
+            nopass.target = self
+            nopass.image = NSImage(systemSymbolName: "key", accessibilityDescription: nil)
+            menu.addItem(nopass)
+        }
+
         menu.addItem(.separator())
 
         let clean = NSMenuItem(title: "屏幕清洁", action: #selector(startCleaning), keyEquivalent: "")
@@ -358,7 +367,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// caffeinate 只能挡住"闲置休眠"，合盖休眠必须用 pmset disablesleep（需要管理员密码）
+    /// 一次性配置 pmset 免密规则，之后切换防止休眠不再弹密码框
+    @objc private func setupNoPassword() {
+        let ok = Lid.installPasswordlessRule()
+        let alert = NSAlert()
+        if ok {
+            alert.messageText = "已开启免密码"
+            alert.informativeText = "之后切换「防止休眠」，以及退出 QuickSwitch 时自动恢复合盖休眠，都不再需要输入密码。"
+        } else {
+            alert.messageText = "免密码设置未完成"
+            alert.informativeText = "可能是取消了授权。未设置期间，切换「防止休眠」仍会弹出密码框。"
+        }
+        alert.runModal()
+    }
+
+    /// caffeinate 只能挡住"闲置休眠"，合盖休眠必须用 pmset disablesleep（需要 root，可配免密）
     private func setCaffeinate(_ on: Bool) {
         guard Lid.setSleepDisabled(on) else { return }   // 用户取消授权就什么也不改
         if on {
@@ -378,17 +401,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - 合盖不休眠
 
 enum Lid {
+    /// 免密规则检查结果缓存（避免每次打开菜单都启动 sudo 进程）
+    private static var nopasswdChecked = false
+    private static var nopasswd = false
+
     static func sleepDisabled() -> Bool {
         sh("pmset -g | awk '/SleepDisabled/ {print $2}'") == "1"
     }
 
-    /// 弹出系统管理员授权框执行 pmset，返回是否成功
+    /// 是否已配置 pmset 免密 sudo（/etc/sudoers.d 中存在 NOPASSWD 规则）
+    static func passwordlessAvailable() -> Bool {
+        if nopasswdChecked { return nopasswd }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        // -n：绝不弹密码提示，需要密码时直接失败
+        p.arguments = ["-n", "/usr/bin/pmset", "-g"]
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        do { try p.run() } catch { nopasswdChecked = true; return false }
+        p.waitUntilExit()
+        nopasswd = p.terminationStatus == 0
+        nopasswdChecked = true
+        return nopasswd
+    }
+
+    /// 切换合盖休眠：优先走免密 sudo（不弹窗）；未配置或规则失效时回退到管理员授权框
+    @discardableResult
     static func setSleepDisabled(_ on: Bool) -> Bool {
+        if passwordlessAvailable() {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            p.arguments = ["-n", "/usr/bin/pmset", "-a", "disablesleep", on ? "1" : "0"]
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            do { try p.run() } catch { return adminPromptSet(on) }
+            p.waitUntilExit()
+            if p.terminationStatus == 0 && sleepDisabled() == on { return true }
+            nopasswd = false   // 规则可能已被删除，下次重新探测并走授权框兜底
+        }
+        return adminPromptSet(on)
+    }
+
+    /// 弹出系统管理员授权框执行 pmset，返回是否成功
+    private static func adminPromptSet(_ on: Bool) -> Bool {
         let script = "do shell script \"/usr/bin/pmset -a disablesleep \(on ? 1 : 0)\" with administrator privileges"
         var err: NSDictionary?
         NSAppleScript(source: script)?.executeAndReturnError(&err)
         return err == nil && sleepDisabled() == on
     }
+
+    /// 一次性安装 sudoers 免密规则：只需在授权框输一次密码，之后切换不再询问
+    @discardableResult
+    static func installPasswordlessRule() -> Bool {
+        let rule = "\(NSUserName()) ALL=(ALL) NOPASSWD: /usr/bin/pmset"
+        // 先写临时文件并用 visudo 校验语法，确认无误再移入 sudoers.d，避免损坏 sudo 配置
+        let shell = "T=$(/usr/bin/mktemp); " +
+            "printf '%s\\n' \(shellSingleQuoted(rule)) > \"$T\"; " +
+            "/usr/sbin/visudo -cf \"$T\" >/dev/null || { /bin/rm -f \"$T\"; exit 1; }; " +
+            "/usr/sbin/chown root:wheel \"$T\"; /bin/chmod 440 \"$T\"; " +
+            "/bin/mv \"$T\" /etc/sudoers.d/pmset-nopasswd"
+        let script = "do shell script \(appleScriptQuoted(shell)) with administrator privileges"
+        var err: NSDictionary?
+        NSAppleScript(source: script)?.executeAndReturnError(&err)
+        nopasswdChecked = false   // 强制重新探测
+        return err == nil && passwordlessAvailable()
+    }
+}
+
+/// shell 单引号转义
+private func shellSingleQuoted(_ s: String) -> String {
+    "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+/// 把字符串包成 AppleScript 字符串字面量（转义反斜杠和双引号）
+private func appleScriptQuoted(_ s: String) -> String {
+    let escaped = s.replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+    return "\"\(escaped)\""
 }
 
 // MARK: - 屏幕清洁
